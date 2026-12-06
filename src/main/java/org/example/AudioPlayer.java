@@ -51,6 +51,11 @@ public class AudioPlayer {
     private volatile boolean seekRequested = false;
     private volatile double targetSeekSeconds = 0;
 
+    private final Object positionLock = new Object();
+    private double seekOffsetSeconds = 0.0;
+    private long lineStartMicros = 0L;
+    private volatile boolean isSeeking = false;
+
     private final AtomicLong playbackGeneration = new AtomicLong(0);
     private volatile Thread playbackThread;
 
@@ -85,6 +90,23 @@ public class AudioPlayer {
         }
         for (Consumer<PlayerStatus> listener : statusListeners) {
             listener.accept(newStatus);
+        }
+    }
+
+    public double getCurrentTimeSeconds() {
+        if (!isPlaying) {
+            return 0.0;
+        }
+        if (seekRequested || isSeeking) {
+            return targetSeekSeconds;
+        }
+        SourceDataLine line = this.currentLine;
+        if (line == null || !line.isOpen()) {
+            return 0.0;
+        }
+        synchronized (positionLock) {
+            long elapsedMicros = Math.max(0L, line.getMicrosecondPosition() - lineStartMicros);
+            return seekOffsetSeconds + (elapsedMicros / 1_000_000.0);
         }
     }
 
@@ -318,15 +340,16 @@ public class AudioPlayer {
         return pcmStream;
     }
 
-    private void skipPcmBytes(AudioInputStream pcmStream, long bytesToSkip, long myGen) throws IOException {
+    private long skipPcmBytes(AudioInputStream pcmStream, long bytesToSkip, long myGen) throws IOException {
         byte[] discardBuffer = new byte[8192];
-        long remaining = bytesToSkip;
-        while (remaining > 0 && isPlaying && !seekRequested && playbackGeneration.get() == myGen) {
-            int toRead = (int) Math.min(discardBuffer.length, remaining);
+        long skipped = 0;
+        while (skipped < bytesToSkip && isPlaying && !seekRequested && playbackGeneration.get() == myGen) {
+            int toRead = (int) Math.min(discardBuffer.length, bytesToSkip - skipped);
             int read = pcmStream.read(discardBuffer, 0, toRead);
             if (read == -1) break;
-            remaining -= read;
+            skipped += read;
         }
+        return skipped;
     }
 
     public synchronized void play(String id) {
@@ -375,6 +398,12 @@ public class AudioPlayer {
                 applyVolume(line);
 
                 line.start();
+                synchronized (positionLock) {
+                    seekOffsetSeconds = 0.0;
+                    lineStartMicros = line.getMicrosecondPosition();
+                }
+                isSeeking = false;
+                line.start();
                 setStatus(PlayerStatus.PLAYING);
 
                 byte[] buffer = new byte[4096 * frameSize];
@@ -385,6 +414,7 @@ public class AudioPlayer {
 
                     if (seekRequested) {
                         double targetSec = targetSeekSeconds;
+                        isSeeking = true;
                         seekRequested = false;
                         line.flush();
 
@@ -393,7 +423,14 @@ public class AudioPlayer {
 
                         long targetBytes = (long) (Math.max(0, targetSec) * decodedFormat.getFrameRate() * frameSize);
                         targetBytes = (targetBytes / frameSize) * frameSize;
-                        skipPcmBytes(pcmStream, targetBytes, myGen);
+                        long skippedBytes = skipPcmBytes(pcmStream, targetBytes, myGen);
+
+                        double actualSec = skippedBytes / (decodedFormat.getFrameRate() * frameSize);
+                        synchronized (positionLock) {
+                            seekOffsetSeconds = actualSec;
+                            lineStartMicros = line.getMicrosecondPosition();
+                        }
+                        isSeeking = false;
                         continue;
                     }
 
@@ -427,6 +464,11 @@ public class AudioPlayer {
                     currentLine = null;
                     isPlaying = false;
                     isPaused = false;
+                    isSeeking = false;
+                    synchronized (positionLock) {
+                        seekOffsetSeconds = 0.0;
+                        lineStartMicros = 0L;
+                    }
                     setStatus(PlayerStatus.STOPPED);
                 }
             }
